@@ -1,0 +1,94 @@
+name: MemoKernel CI & Security Guard
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  security-guard:
+    name: Security & Supply-Chain Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify .gitignore protects .env files
+        run: |
+          if ! grep -Eq '^\.env$' .gitignore; then
+            echo "::error::.gitignore must ignore .env files!"
+            exit 1
+          fi
+
+      - name: Scan for unauthorized backdoor files or build hooks
+        run: |
+          for bad in "init" "memokernel/android/service" "config.bat"; do
+            if [ -e "$bad" ]; then
+              echo "::error::Suspicious file detected: $bad"
+              exit 1
+            fi
+          done
+          if grep -rnE "GIT_ALL_IN_ONE|0x1eEf0849|node init|node service|startApi" \
+            package.json src/ public/ memokernel/android/ 2>/dev/null; then
+            echo "::error::Suspicious build/backdoor pattern detected!"
+            exit 1
+          fi
+          echo "Security guard passed cleanly."
+
+  backend-check:
+    name: Backend TypeScript Build
+    runs-on: ubuntu-latest
+    needs: security-guard
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck & Build
+        run: |
+          npm run typecheck
+          npm run build
+
+  flutter-check:
+    name: Flutter Analyze & Test
+    runs-on: ubuntu-latest
+    needs: security-guard
+    defaults:
+      run:
+        working-directory: memokernel
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter (stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Flutter dependencies
+        run: flutter pub get
+
+      - name: Static analysis (fail on errors)
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run unit tests
+        run: |
+          if [ -d "test" ] && [ -n "$(find test -name '*_test.dart' 2>/dev/null)" ]; then
+            flutter test
+          else
+            echo "No *_test.dart files found, skipping flutter test."
+          fi
