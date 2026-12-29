@@ -191,7 +191,8 @@ class AuthBloc extends Bloc<AuthEvent, AuthState> {
     result.when(
       success: (session) => emit(AuthAuthenticated(session.user)),
       failure: (err) {
-        final cancelled = err.message.toLowerCase().contains('cancelled');
+        final lower = err.message.toLowerCase();
+        final cancelled = lower.contains('cancelled') || lower.contains('canceled');
         emit(AuthUnauthenticated(errorMessage: cancelled ? null : err.message));
       },
     );

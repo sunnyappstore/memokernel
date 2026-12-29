@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 import '../../../../core/config/app_branding.dart';
 import '../../../../core/network/api_endpoints.dart';
@@ -13,7 +14,8 @@ class AuthRepositoryImpl implements AuthRepository {
   final DioClient _dioClient;
   final TokenStorage _tokenStorage;
   final RevenueCatService _revenueCat;
-  final GoogleSignIn _googleSignIn;
+  GoogleSignIn? _googleSignInOverride;
+  GoogleSignIn? _resolvedGoogleSignIn;
 
   AuthRepositoryImpl({
     required DioClient dioClient,
@@ -23,13 +25,28 @@ class AuthRepositoryImpl implements AuthRepository {
   })  : _dioClient = dioClient,
         _tokenStorage = tokenStorage,
         _revenueCat = revenueCat,
-        _googleSignIn = googleSignIn ??
-            GoogleSignIn(
-              scopes: const ['email', 'profile'],
-              serverClientId: AppBranding.googleServerClientId.isNotEmpty
-                  ? AppBranding.googleServerClientId
-                  : null,
-            );
+        _googleSignInOverride = googleSignIn;
+
+  Future<GoogleSignIn> _getGoogleSignInClient() async {
+    if (_googleSignInOverride != null) return _googleSignInOverride!;
+    if (_resolvedGoogleSignIn != null) return _resolvedGoogleSignIn!;
+
+    String serverClientId = AppBranding.googleServerClientId.trim();
+    if (serverClientId.isEmpty) {
+      try {
+        final cfg = await _dioClient.get(ApiEndpoints.authConfig);
+        serverClientId = (cfg['googleClientId'] as String?)?.trim() ?? '';
+      } catch (_) {
+        // Fallback if offline or endpoint unreachable
+      }
+    }
+
+    _resolvedGoogleSignIn = GoogleSignIn(
+      scopes: const ['email', 'profile'],
+      serverClientId: serverClientId.isNotEmpty ? serverClientId : null,
+    );
+    return _resolvedGoogleSignIn!;
+  }
 
   @override
   Future<ApiResult<UserModel?>> checkSession() async {
@@ -148,28 +165,60 @@ class AuthRepositoryImpl implements AuthRepository {
   @override
   Future<ApiResult<AuthSessionModel>> loginWithGoogle({String? timezone}) async {
     try {
-      final account = await _googleSignIn.signIn();
+      final googleClient = await _getGoogleSignInClient();
+
+      // Always clear stale local Google Play Services session first so Android/iOS
+      // never returns an expired cached 1-hour idToken and always shows account picker cleanly.
+      await googleClient.signOut().catchError((_) => null);
+
+      final account = await googleClient.signIn();
       if (account == null) {
         return const ApiFailure(
           ValidationException(message: 'Google sign-in was cancelled.'),
         );
       }
-      final googleAuth = await account.authentication;
-      final idToken = googleAuth.idToken;
-      if (idToken == null || idToken.isEmpty) {
+
+      var googleAuth = await account.authentication;
+      var idToken = googleAuth.idToken;
+      var accessToken = googleAuth.accessToken;
+
+      // If Play Services returned an empty idToken from auth cache, force a cache clear & retry once
+      if ((idToken == null || idToken.isEmpty) && (accessToken == null || accessToken.isEmpty)) {
+        await account.clearAuthCache();
+        googleAuth = await account.authentication;
+        idToken = googleAuth.idToken;
+        accessToken = googleAuth.accessToken;
+      }
+
+      if ((idToken == null || idToken.isEmpty) && (accessToken == null || accessToken.isEmpty)) {
         return const ApiFailure(
           ServerException(
-            message: 'Unable to obtain Google ID token. Please verify Google Sign-In configuration.',
+            message: 'Unable to obtain Google credentials. Please check Google Play Services and try again.',
           ),
         );
       }
-      final data = await _dioClient.post(
-        ApiEndpoints.googleAuth,
-        data: {
-          'idToken': idToken,
-          if (timezone != null && timezone.isNotEmpty) 'timezone': timezone,
-        },
-      );
+
+      Future<Map<String, dynamic>> exchangeTokens(String? idTok, String? accTok) {
+        return _dioClient.post(
+          ApiEndpoints.googleAuth,
+          data: {
+            if (idTok != null && idTok.isNotEmpty) 'idToken': idTok,
+            if (accTok != null && accTok.isNotEmpty) 'accessToken': accTok,
+            if (timezone != null && timezone.isNotEmpty) 'timezone': timezone,
+          },
+        );
+      }
+
+      Map<String, dynamic> data;
+      try {
+        data = await exchangeTokens(idToken, accessToken);
+      } on UnauthorizedException {
+        // Auto-recover once if Play Services handed back a stale token
+        await account.clearAuthCache();
+        final refreshed = await account.authentication;
+        data = await exchangeTokens(refreshed.idToken, refreshed.accessToken);
+      }
+
       final session = AuthSessionModel.fromJson(data);
       if (session.token.isEmpty || session.user.id.isEmpty) {
         return const ApiFailure(
@@ -179,9 +228,44 @@ class AuthRepositoryImpl implements AuthRepository {
       await _tokenStorage.saveToken(session.token);
       await _revenueCat.logInUser(session.user.id);
       return ApiSuccess(session);
+    } on PlatformException catch (e) {
+      final codeLower = e.code.toLowerCase();
+      final msgLower = (e.message ?? '').toLowerCase();
+      if (codeLower.contains('cancel') ||
+          msgLower.contains('cancel') ||
+          msgLower.contains('12501')) {
+        return const ApiFailure(
+          ValidationException(message: 'Google sign-in was cancelled.'),
+        );
+      }
+      if (codeLower.contains('network') || msgLower.contains('apiexception: 7')) {
+        return const ApiFailure(
+          NoInternetException(
+            message: 'Network error connecting to Google Play Services. Check your connection and try again.',
+          ),
+        );
+      }
+      if (msgLower.contains('apiexception: 10') || msgLower.contains('developer_error')) {
+        return const ApiFailure(
+          ServerException(
+            message: 'Google Sign-In configuration mismatch (Error 10: App Signing SHA-1). Please update the app or use email sign-in.',
+          ),
+        );
+      }
+      return ApiFailure(
+        UnknownNetworkException(
+          message: e.message ?? 'Google Sign-In failed (${e.code}). Please try again.',
+        ),
+      );
     } on ApiException catch (e) {
       return ApiFailure(e);
     } catch (e) {
+      final text = e.toString().toLowerCase();
+      if (text.contains('cancel') || text.contains('12501')) {
+        return const ApiFailure(
+          ValidationException(message: 'Google sign-in was cancelled.'),
+        );
+      }
       return ApiFailure(UnknownNetworkException(message: e.toString()));
     }
   }
@@ -278,7 +362,10 @@ class AuthRepositoryImpl implements AuthRepository {
     try {
       await _tokenStorage.clearToken();
       await _revenueCat.logOutUser();
-      await _googleSignIn.signOut().catchError((_) => null);
+      final client = _googleSignInOverride ?? _resolvedGoogleSignIn;
+      if (client != null) {
+        await client.signOut().catchError((_) => null);
+      }
       return const ApiSuccess<void>(null);
     } catch (e) {
       return ApiFailure(UnknownNetworkException(message: e.toString()));
@@ -291,6 +378,11 @@ class AuthRepositoryImpl implements AuthRepository {
       await _dioClient.delete(ApiEndpoints.me);
       await _tokenStorage.clearToken();
       await _revenueCat.logOutUser();
+      final client = _googleSignInOverride ?? _resolvedGoogleSignIn;
+      if (client != null) {
+        await client.disconnect().catchError((_) => null);
+        await client.signOut().catchError((_) => null);
+      }
       return const ApiSuccess<void>(null);
     } on ApiException catch (e) {
       return ApiFailure(e);

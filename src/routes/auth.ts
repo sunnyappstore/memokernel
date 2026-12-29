@@ -60,10 +60,45 @@ const ResetPasswordSchema = z.object({
   newPassword: z.string().min(8).max(128),
 });
 
-const GoogleAuthSchema = z.object({
-  idToken: z.string().min(20),
-  timezone: z.string().max(64).optional(),
-});
+const GoogleAuthSchema = z
+  .object({
+    idToken: z.string().min(20).optional(),
+    accessToken: z.string().min(20).optional(),
+    timezone: z.string().max(64).optional(),
+  })
+  .refine((d) => Boolean(d.idToken || d.accessToken), {
+    message: 'Either idToken or accessToken is required',
+  });
+
+async function fetchJsonWithRetry(
+  url: string,
+  init?: RequestInit,
+  attempts = 3
+): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      const resp = await fetch(url, { ...init, signal: controller.signal });
+      clearTimeout(timer);
+      const data = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      // Retry on 5xx transient Google errors; return immediately on 2xx or 4xx
+      if (resp.status >= 500 && i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+        continue;
+      }
+      return { ok: resp.ok, status: resp.status, data };
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err;
+      if (i < attempts - 1) {
+        await new Promise((r) => setTimeout(r, 250 * (i + 1)));
+      }
+    }
+  }
+  throw lastErr ?? new Error('Google OAuth verification network timeout');
+}
 
 function hashResetCode(email: string, code: string): string {
   return crypto
@@ -278,29 +313,89 @@ export function createAuthRouter(deps: {
       });
     }
 
-    let tokenInfo: Record<string, string>;
-    try {
-      const verifyResp = await fetch(
-        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`
-      );
-      if (!verifyResp.ok) {
-        return res.status(401).json({ error: 'Invalid or expired Google ID token', code: 'INVALID_GOOGLE_TOKEN' });
+    let email = '';
+    let emailVerified = false;
+    let googleDisplayName = '';
+    let verifiedAudience = false;
+    let networkFailure = false;
+
+    // 1. Primary path: verify Google ID token
+    if (parsed.data.idToken) {
+      try {
+        const idResp = await fetchJsonWithRetry(
+          `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(parsed.data.idToken)}`
+        );
+        if (idResp.ok) {
+          const aud = String(idResp.data.aud ?? '').trim();
+          const azp = String(idResp.data.azp ?? '').trim();
+          if (allowedClientIds.includes(aud) || allowedClientIds.includes(azp)) {
+            verifiedAudience = true;
+            email = String(idResp.data.email ?? '').trim().toLowerCase();
+            emailVerified =
+              idResp.data.email_verified === 'true' || idResp.data.email_verified === true;
+            googleDisplayName = String(idResp.data.name ?? '').trim();
+          } else if (!parsed.data.accessToken) {
+            return res
+              .status(401)
+              .json({ error: 'Google token audience mismatch', code: 'INVALID_GOOGLE_AUDIENCE' });
+          }
+        }
+      } catch {
+        networkFailure = true;
       }
-      tokenInfo = (await verifyResp.json()) as Record<string, string>;
-    } catch {
-      return res.status(502).json({ error: 'Unable to verify Google account right now. Please try again.' });
     }
 
-    const aud = (tokenInfo.aud ?? '').trim();
-    const azp = (tokenInfo.azp ?? '').trim();
-    if (!allowedClientIds.includes(aud) && !allowedClientIds.includes(azp)) {
-      return res.status(401).json({ error: 'Google token audience mismatch', code: 'INVALID_GOOGLE_AUDIENCE' });
+    // 2. Fallback path: verify Google OAuth accessToken (handles expired/missing idToken on Android OEMs)
+    if ((!verifiedAudience || !email) && parsed.data.accessToken) {
+      try {
+        const [tokenResp, profileResp] = await Promise.all([
+          fetchJsonWithRetry(
+            `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(parsed.data.accessToken)}`
+          ),
+          fetchJsonWithRetry('https://www.googleapis.com/oauth2/v3/userinfo', {
+            headers: { Authorization: `Bearer ${parsed.data.accessToken}` },
+          }),
+        ]);
+
+        if (tokenResp.ok && profileResp.ok) {
+          const aud = String(tokenResp.data.aud ?? '').trim();
+          const azp = String(tokenResp.data.azp ?? '').trim();
+          if (!allowedClientIds.includes(aud) && !allowedClientIds.includes(azp)) {
+            return res
+              .status(401)
+              .json({ error: 'Google token audience mismatch', code: 'INVALID_GOOGLE_AUDIENCE' });
+          }
+          verifiedAudience = true;
+          networkFailure = false;
+          email = String(profileResp.data.email ?? tokenResp.data.email ?? '')
+            .trim()
+            .toLowerCase();
+          emailVerified =
+            profileResp.data.email_verified === true ||
+            profileResp.data.email_verified === 'true' ||
+            tokenResp.data.email_verified === 'true';
+          googleDisplayName = String(profileResp.data.name ?? '').trim();
+        }
+      } catch {
+        networkFailure = true;
+      }
     }
 
-    const email = (tokenInfo.email ?? '').trim().toLowerCase();
-    const emailVerified = tokenInfo.email_verified === 'true';
+    if (!verifiedAudience) {
+      if (networkFailure) {
+        return res
+          .status(502)
+          .json({ error: 'Unable to verify Google account right now. Please try again.' });
+      }
+      return res
+        .status(401)
+        .json({ error: 'Invalid or expired Google token. Please try signing in again.', code: 'INVALID_GOOGLE_TOKEN' });
+    }
+
     if (!email || !emailVerified) {
-      return res.status(401).json({ error: 'Google account email must be verified', code: 'EMAIL_NOT_VERIFIED' });
+      return res
+        .status(401)
+        .json({ error: 'Google account email must be verified', code: 'EMAIL_NOT_VERIFIED' });
     }
 
     const { timezone } = parsed.data;
@@ -323,8 +418,8 @@ export function createAuthRouter(deps: {
     }
 
     const displayName =
-      tokenInfo.name && tokenInfo.name.trim().length >= 2
-        ? tokenInfo.name.trim().slice(0, 80)
+      googleDisplayName.length >= 2
+        ? googleDisplayName.slice(0, 80)
         : generateDefaultDisplayName(email);
     const randomPasswordHash = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
     const user = await store.createUser({

@@ -25,6 +25,6 @@ abstract final class AppBranding {
   // Google Sign-In Web OAuth Client ID (passed as serverClientId to receive idToken on Android)
   static const String googleServerClientId = String.fromEnvironment(
     'GOOGLE_SERVER_CLIENT_ID',
-    defaultValue: '',
+    defaultValue: '887484455498-v09tnq8n267baus5287fdjpvi1n24d38.apps.googleusercontent.com',
   );
 }

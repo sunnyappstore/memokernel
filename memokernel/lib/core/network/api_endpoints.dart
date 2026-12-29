@@ -10,6 +10,7 @@ abstract final class ApiEndpoints {
   static const String health = '/api/health';
 
   // Auth
+  static const String authConfig = '/api/auth/config';
   static const String register = '/api/auth/register';
   static const String login = '/api/auth/login';
   static const String googleAuth = '/api/auth/google';
